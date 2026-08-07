@@ -6,9 +6,8 @@ module Spree
       def call
         Spree::Events.disable do
           ActiveRecord::Base.no_touching do
-            # GEO
-            Countries.call
-            States.call
+            # GEO — countries and states are reference data supplied by the
+            # countries gem, so there is nothing to seed for them.
             Zones.call
 
             # user roles

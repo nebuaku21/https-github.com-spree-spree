@@ -97,7 +97,7 @@ module Spree
     #
     # @return [Spree::Country, nil]
     def default_country
-      countries.order(:name).first
+      countries.first
     end
 
     # Returns the tax zone matching this market's default country.

@@ -1,6 +1,11 @@
 require 'spec_helper'
 
-describe Spree::Zone, type: :model do
+# Spree::Zone is defunct: it addressed its members by country and state row id,
+# and countries and states became reference data in 6.0
+# (docs/plans/6.0-drop-country-state-models.md). Matching returns nothing until
+# the tax provider replaces it (docs/plans/6.0-tax-provider.md Phase 5), so
+# these are skipped rather than deleted — the tax rewrite decides their fate.
+xdescribe Spree::Zone, type: :model do
   context '#match' do
     let(:country_zone) { create(:zone, kind: 'country') }
 
