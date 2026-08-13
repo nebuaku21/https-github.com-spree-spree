@@ -161,8 +161,12 @@ module Spree
 
     # +country_iso+ and +state_abbr+ are the columns the address stores its
     # geography in; +country+ and +state+ read through them.
+    # A blank code leaves the country alone: partial updates post only the
+    # fields they change, and an absent one must not wipe the address.
     def country_iso=(value)
-      super(value.presence&.to_s&.upcase)
+      return if value.blank?
+
+      super(value.to_s.upcase)
     end
 
     def state_abbr=(value)

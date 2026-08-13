@@ -26,9 +26,6 @@ Gem::Specification.new do |s|
   s.files        = Dir["{app,config,db,lib}/**/*", "spec/fixtures/**/*", "Rakefile", "README.md"].reject { |f| f.match(/^spec/) && !f.match(/^spec\/fixtures/) }
   s.require_path = 'lib'
 
-  # Only used by the spec that replays the pre-6.0 seeded state list and fails
-  # if any code it produced stops resolving through Spree::IsoData.
-  s.add_development_dependency 'carmen', '>= 1.0'
   s.add_development_dependency 'i18n-tasks'
 
   s.add_dependency 'rails', '>= 8.1', '< 8.2'

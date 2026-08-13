@@ -70,8 +70,13 @@ module Spree
 
     # SDK clients use country_iso/state_abbr because Country/State don't expose
     # prefixed IDs — their `iso` is the public handle.
+    #
+    # A blank code leaves the country alone, mirroring Spree::Address: partial
+    # updates post only the fields they change.
     def country_iso=(value)
-      super(value.presence&.to_s&.upcase)
+      return if value.blank?
+
+      super(value.to_s.upcase)
     end
 
     def state_abbr=(value)

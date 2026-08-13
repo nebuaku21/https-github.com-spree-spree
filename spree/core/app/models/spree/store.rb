@@ -172,12 +172,9 @@ module Spree
 
     has_many :data_feeds, class_name: 'Spree::DataFeed'
 
-    # Countries are reference data, so this reads back from the stored code
-    # rather than being an association. Markets override it when present.
-    def default_country
-      Spree::Country.by_iso(read_attribute(:default_country_iso_code))
-    end
-
+    # Countries are reference data, so this is a plain writer over the stored
+    # code. Reading goes through Spree::Stores::Markets#default_country, which
+    # prefers the default market's country when the store has markets.
     def default_country=(value)
       self[:default_country_iso_code] = value&.iso
     end

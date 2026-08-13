@@ -9,6 +9,10 @@ class DropCountryAndStateTables < ActiveRecord::Migration[7.2]
     remove_column :spree_delivery_zone_members, :country_id
     remove_column :spree_delivery_zone_members, :state_id
 
+    # Dropped explicitly: SQLite rebuilds a table to remove a column and
+    # rewrites this index to the columns that survive, leaving it unique on
+    # market_id alone — which would allow a market only one country.
+    remove_index :spree_market_countries, name: 'index_spree_market_countries_on_market_id_and_country_id'
     remove_column :spree_market_countries, :country_id
 
     remove_column :spree_stock_locations, :country_id
