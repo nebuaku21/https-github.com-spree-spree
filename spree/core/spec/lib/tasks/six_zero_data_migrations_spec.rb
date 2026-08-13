@@ -185,10 +185,27 @@ describe '6.0 data migration tasks' do
   end
 
   describe 'spree:migrate_zones_to_delivery_zones' do
-    let!(:country) { Spree::Country.by_iso('US') }
+    # A legacy zone points at a country row, which is what the task reads to
+    # resolve the ISO code — countries stopped being records in 6.0.
+    let!(:country_id) do
+      connection = ActiveRecord::Base.connection
+      now = connection.quote(Time.current)
+      connection.insert(<<~SQL.squish)
+        INSERT INTO spree_countries (iso, iso3, iso_name, name, created_at, updated_at)
+        VALUES ('US', 'USA', 'UNITED STATES OF AMERICA', 'United States of America', #{now}, #{now})
+      SQL
+      connection.select_value("SELECT id FROM spree_countries WHERE iso = 'US'")
+    end
     let!(:zone) do
       zone = Spree::Zone.create!(name: "Legacy Ship Zone #{Time.current.to_f}", kind: 'shipping')
-      zone.zone_members.create!(zoneable: country)
+      # Inserted directly: the polymorphic zoneable can no longer resolve to
+      # Spree::Country, so the presence validation would reject it.
+      connection = ActiveRecord::Base.connection
+      now = connection.quote(Time.current)
+      connection.insert(<<~SQL.squish)
+        INSERT INTO spree_zone_members (zone_id, zoneable_type, zoneable_id, created_at, updated_at)
+        VALUES (#{zone.id}, 'Spree::Country', #{country_id}, #{now}, #{now})
+      SQL
       zone
     end
     let!(:delivery_method) { create(:shipping_method) }
@@ -205,7 +222,7 @@ describe '6.0 data migration tasks' do
       expect(delivery_zone.metadata['migrated_from_zone_id']).to eq(zone.id)
       expect(delivery_zone.store_id).to eq(delivery_method.store_id)
       expect(delivery_zone.delivery_profile_id).to eq(delivery_method.delivery_profile_id)
-      expect(delivery_zone.members.pluck(:member_type, :country_id)).to eq([['country', country.id]])
+      expect(delivery_zone.members.pluck(:member_type, :country_iso)).to eq([['country', 'US']])
       expect(delivery_method.reload.delivery_zone_id).to eq(delivery_zone.id)
     end
 

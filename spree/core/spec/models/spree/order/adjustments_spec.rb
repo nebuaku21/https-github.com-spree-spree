@@ -31,7 +31,6 @@ describe Spree::Order do
 
     let!(:country) { create(:country) }
     let!(:zone) { create(:zone) }
-    let!(:zone_member) { create(:zone_member, zone: zone, zoneable: country) }
     let(:address) { create(:address, country: country) }
 
     let!(:tax_category) { create(:tax_category) }

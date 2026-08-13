@@ -271,7 +271,7 @@ describe Spree::LineItem, type: :model do
     context 'when order has a tax zone' do
       let(:tax_rate_zone) do
         create(:zone, default_tax: true, kind: 'country').tap do |zone|
-          zone.zone_members.create!(zoneable: order.tax_address.country)
+          zone.zone_members.create
         end
       end
 
