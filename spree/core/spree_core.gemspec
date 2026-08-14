@@ -35,7 +35,6 @@ Gem::Specification.new do |s|
   s.add_dependency 'acts-as-taggable-on'
   s.add_dependency 'awesome_nested_set', '~> 3.3', '>= 3.3.1'
   s.add_dependency 'benchmark' # needed for ruby 4.0 and benchmark gem
-  s.add_dependency 'carmen', '>= 1.0'
   s.add_dependency 'cancancan', '~> 3.2'
   s.add_dependency 'countries'
   s.add_dependency 'friendly_id', '~> 5.2', '>= 5.2.1'

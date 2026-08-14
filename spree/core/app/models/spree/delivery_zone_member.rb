@@ -15,24 +15,48 @@ module Spree
     ].freeze
 
     belongs_to :delivery_zone, class_name: 'Spree::DeliveryZone', inverse_of: :members
-    belongs_to :country, class_name: 'Spree::Country', optional: true
-    belongs_to :state, class_name: 'Spree::State', optional: true
+
+    # Geography is reference data: a member stores codes and reads the objects
+    # back through the registry.
+    def country
+      Spree::Country.by_iso(country_iso) if country_iso.present?
+    end
+
+    def country=(value)
+      self.country_iso = value&.iso
+    end
+
+    def state
+      Spree::State.resolve(country_iso, state_abbr) if country_iso.present? && state_abbr.present?
+    end
+
+    def state=(value)
+      self.state_abbr = value&.abbr
+      self.country_iso ||= value.country_iso if value
+    end
 
     normalizes :postal_code_prefix, :postal_code_from, :postal_code_to,
                with: ->(value) { Spree::Address.normalize_zipcode(value).presence }
 
+    before_validation :normalize_iso_codes
+
     validates :member_type, presence: true, inclusion: { in: MEMBER_TYPES }
-    validates :country, presence: true, if: -> { member_type.in?(%w[country postal_code]) }
-    validates :state, presence: true, if: -> { member_type == 'state' }
+    validates :country_iso, presence: true, if: -> { member_type.in?(MEMBER_TYPES) }
+    validates :state_abbr, presence: true, if: -> { member_type == 'state' }
     validate :postal_definition, if: -> { member_type == 'postal_code' }
+    validate :geography_resolvable
 
     # @param address [Spree::Address]
     # @return [Boolean] whether the address falls inside this member
+    #
+    # A state member compares the country too: a subdivision code is only
+    # unique within its country, so "CA" alone would match California and
+    # several other places.
     def match?(address)
       case member_type
-      when 'country' then address.country_id == country_id
-      when 'state' then address.state_id == state_id
-      when 'postal_code' then address.country_id == country_id && postal_match?(address.normalized_zipcode)
+      when 'country' then same_country?(address)
+      when 'state' then same_country?(address) && address.state_abbr.present? && address.state_abbr == state_abbr
+      when 'postal_code' then same_country?(address) && postal_match?(address.normalized_zipcode)
       else false
       end
     end
@@ -44,8 +68,40 @@ module Spree
 
     private
 
+    def same_country?(address)
+      country_iso.present? && address.country_iso == country_iso
+    end
+
+    # Members can still be built from country/state records, so the codes are
+    # filled from them until those associations go in 6.1. A state supplies its
+    # country as well — see +match?+.
+    def normalize_iso_codes
+      self.country_iso = country.iso if country_iso.blank? && country.present?
+
+      if state.present?
+        self.state_abbr = state.abbr if state_abbr.blank?
+        self.country_iso = state.country&.iso if country_iso.blank?
+      end
+
+      # Matching compares stored codes verbatim, so what is stored has to be
+      # the canonical form — otherwise 'us' or a retired subdivision code
+      # would sit in the column and match nothing for the row's whole life.
+      self.country_iso = country_iso.to_s.strip.upcase.presence
+
+      return if state_abbr.blank? || country_iso.blank?
+
+      self.state_abbr = Spree::IsoData.subdivision_code(country_iso, state_abbr)
+    end
+
     # Stored values are normalized on assignment (see +normalizes+ above), so
     # matching compares normalized against normalized.
+    # normalize_iso_codes nils anything the registry can't resolve, so a blank
+    # column here means the caller supplied something invalid.
+    def geography_resolvable
+      errors.add(:country_iso, :invalid) if country_iso.present? && Spree::Country.by_iso(country_iso).nil?
+      errors.add(:state_abbr, :invalid) if member_type == 'state' && state_abbr.blank? && state.present?
+    end
+
     def postal_match?(zipcode)
       return false if zipcode.blank?
 
@@ -67,7 +123,7 @@ module Spree
         return
       end
 
-      unless country&.iso.present? && range_capable_country_isos.include?(country.iso)
+      unless country_iso.present? && range_capable_country_isos.include?(country_iso)
         errors.add(:base, Spree.t('errors.messages.delivery_zone_range_not_supported'))
         return
       end

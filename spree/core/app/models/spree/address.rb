@@ -33,14 +33,40 @@ module Spree
 
     scope :not_deleted, -> { where(deleted_at: nil) }
 
+    # Matches a subdivision by code or by name. Only the code is stored, so a
+    # name is resolved to the codes it could mean before querying.
     scope :by_state_name_or_abbr, lambda { |state_name|
-      joins(:state).merge(Spree::State.where(name: state_name).or(Spree::State.where(abbr: state_name)))
+      codes = Spree::IsoData.countries.filter_map do |country|
+        Spree::IsoData.subdivision_code(country.alpha2, state_name)
+      end.uniq
+
+      where(state_abbr: ([state_name] + codes).uniq)
     }
 
     scope :not_quick_checkout, -> { where(quick_checkout: false) }
 
-    belongs_to :country, class_name: 'Spree::Country'
-    belongs_to :state, class_name: 'Spree::State', optional: true
+    # Geography is reference data, so these read through the registry rather
+    # than being associations. Assigning either one sets its code.
+    def country
+      @country = nil if @country && @country.iso != country_iso
+      @country ||= Spree::Country.by_iso(country_iso) if country_iso.present?
+    end
+
+    def country=(value)
+      @country = value
+      self[:country_iso] = value&.iso&.to_s&.upcase
+    end
+
+    def state
+      @state = nil if @state && (@state.abbr != state_abbr || @state.country_iso != country_iso)
+      @state ||= Spree::State.resolve(country_iso, state_abbr) if country_iso.present? && state_abbr.present?
+    end
+
+    def state=(value)
+      @state = value
+      self[:state_abbr] = value&.abbr
+      self[:country_iso] ||= value.country_iso if value
+    end
     # we need a safe operator here as Address is added to custom_field_enabled_resources in Engine
     belongs_to :customer, class_name: Spree.customer_class&.name, optional: true, touch: true
     include Spree::DeprecatedCustomerAlias
@@ -82,8 +108,7 @@ module Spree
       end
     end
 
-    delegate :name, :iso3, :iso, :iso_name, to: :country, prefix: true, allow_nil: true
-    delegate :abbr, to: :state, prefix: true, allow_nil: true
+    delegate :name, :iso3, :iso_name, to: :country, prefix: true, allow_nil: true
 
     alias_attribute :postal_code, :zipcode
     alias_attribute :first_name, :firstname
@@ -102,18 +127,55 @@ module Spree
       self.class.normalize_zipcode(zipcode)
     end
 
-    # Writer methods for API convenience - these set country/state from ISO/abbr codes
-    # The reader methods (country_iso, state_abbr) are delegates to country.iso and state.abbr
+    # Normalizes a params hash for query builders like +find_or_create_by+,
+    # which match on exactly the keys they are given. Codes are upcased so a
+    # lookup finds the row a save would have written, the redundant foreign
+    # keys are dropped, and a +state_name+ that names a real subdivision
+    # becomes the code that a saved address would hold.
+    #
+    # Assignment does not need this — the writers and their +before_validation+
+    # callbacks resolve both halves.
+    #
+    # @param params [Hash]
+    # @return [Hash]
+    def self.resolve_geo_params(params)
+      params = params.to_h.symbolize_keys
+      params.delete(:country_id)
+      params.delete(:state_id)
+
+      country_iso = params[:country_iso].presence&.to_s&.upcase
+      params[:country_iso] = country_iso if country_iso
+
+      if params[:state_abbr].present?
+        params[:state_abbr] = params[:state_abbr].to_s.upcase
+      elsif country_iso && params[:state_name].present?
+        matched = Spree::IsoData.subdivision_code(country_iso, params[:state_name])
+
+        if matched
+          params[:state_abbr] = matched
+          params.delete(:state_name)
+        end
+      end
+
+      params
+    end
+
+    # +country_iso+ and +state_abbr+ are the columns the address stores its
+    # geography in; +country+ and +state+ read through them.
+    # A blank code leaves the country alone: partial updates post only the
+    # fields they change, and an absent one must not wipe the address.
     def country_iso=(value)
-      @country_iso_input = value
+      return if value.blank?
+
+      super(value.to_s.upcase)
     end
 
     def state_abbr=(value)
-      @state_abbr_input = value
+      super(value.presence&.to_s&.upcase)
     end
 
-    self.whitelisted_ransackable_attributes = ADDRESS_FIELDS
-    self.whitelisted_ransackable_associations = %w[country state customer]
+    self.whitelisted_ransackable_attributes = ADDRESS_FIELDS + %w[country_iso state_abbr]
+    self.whitelisted_ransackable_associations = %w[customer]
 
     def self.required_fields
       Spree::Address.validators.map do |v|
@@ -140,7 +202,7 @@ module Spree
     end
 
     def state_text
-      state.try(:abbr) || state.try(:name) || state_name
+      state_abbr.presence || state.try(:name) || state_name
     end
 
     def state_name_text
@@ -176,8 +238,10 @@ module Spree
       attributes.except(*EXCLUDED_KEYS_FOR_COMPARISON)
     end
 
+    # A country alone doesn't make an address — a new one is pre-filled with the
+    # store's default, so both the code and the association are ignored here.
     def empty?
-      attributes.except('id', 'created_at', 'updated_at', 'country_id').all? { |_, v| v.nil? }
+      attributes.except('id', 'created_at', 'updated_at', 'country_id', 'country_iso').all? { |_, v| v.nil? }
     end
 
     # Generates an address hash for payment gateway options
@@ -271,7 +335,8 @@ module Spree
 
     def should_geocode?
       Spree::Config[:geocode_addresses] && (
-        saved_changes.key?(:address1) || saved_changes.key?(:city) || saved_changes.key?(:state_id) || saved_changes.key?(:country_id)
+        saved_changes.key?(:address1) || saved_changes.key?(:city) ||
+        saved_changes.key?(:state_abbr) || saved_changes.key?(:country_iso)
       )
     end
 
@@ -281,24 +346,56 @@ module Spree
       self.phone ||= customer.phone
     end
 
+    # The ISO code is what the address stores; the association is kept in step
+    # with it for the one release it still exists. Assigning +country+ directly
+    # is equally supported — whichever half was set fills in the other.
     def normalize_country
-      iso = @country_iso_input
-      return if iso.blank?
+      # Reads the column, not +country_iso+, whose association fallback would
+      # make this branch always taken once a country is assigned.
+      submitted_iso = self[:country_iso].presence
 
-      self.country = Spree::Country.by_iso(iso)
-      @country_iso_input = nil
+      if submitted_iso.present?
+        self.country = Spree::Country.by_iso(submitted_iso) unless country&.iso == submitted_iso
+        # An unrecognised code leaves no country to validate against; the
+        # presence validation on +country+ reports it.
+        self[:country_iso] = country.iso if country
+      elsif country.present?
+        self[:country_iso] = country.iso
+      end
     end
 
+    # Resolves the subdivision code from whichever handle the caller supplied:
+    # +state_abbr+ (which may be a retired code), or a +state_name+ that names
+    # a real subdivision of this country. A name matching nothing is left
+    # alone — countries without subdivisions keep it as free text, and
+    # +state_validate+ decides whether that is acceptable.
     def normalize_state
-      abbr = @state_abbr_input
-      return if abbr.blank? || country.blank?
+      return if country_iso.blank?
 
-      self.state = country.states.find_by(abbr: abbr)
-      @state_abbr_input = nil
+      submitted_abbr = self[:state_abbr].presence
+
+      if submitted_abbr.present?
+        resolved = Spree::IsoData.subdivision_code(country_iso, submitted_abbr)
+
+        # A code that means nothing in this country is stale — it came from the
+        # country the address just moved off — so drop it and let the other
+        # handles (a state_name, or nothing) decide.
+        self[:state_abbr] = resolved
+        return if resolved
+      end
+
+      return if state_name.blank?
+
+      matched = Spree::IsoData.subdivision_code(country_iso, state_name)
+      return if matched.blank?
+
+      self[:state_abbr] = matched
+      self.state_name = nil
     end
 
     def clear_state
       self.state = nil
+      self[:state_abbr] = nil
     end
 
     def clear_state_name
@@ -306,11 +403,12 @@ module Spree
     end
 
     def clear_invalid_state_entities
-      if state.present? && (state.country != country)
-        clear_state
-      elsif state_name.present? && !country.states_required? && country.states.empty?
-        clear_state_name
-      end
+      # A subdivision that means nothing in this country was already dropped by
+      # normalize_state; what is left is free text on a country that has no
+      # subdivisions to match it against.
+      return unless state_name.present? && !country.states_required? && country.states.empty?
+
+      clear_state_name
     end
 
     def set_user_attributes
@@ -323,37 +421,27 @@ module Spree
       customer.save! if customer.changed?
     end
 
+    # normalize_state has already resolved the code, so what is left to check
+    # is whether a country that requires a subdivision actually got one.
     def state_validate
       # Skip state validation without country (also required).
       # Whether a state is required is the country's call.
       return if country.blank?
       return unless country.states_required
 
-      # ensure associated state belongs to country
-      if state.present?
-        if state.country == country
-          clear_state_name # not required as we have a valid state and country combo
-        elsif state_name.present?
-          clear_state
-        else
-          errors.add(:state, :invalid)
-        end
+      if state_abbr.present?
+        clear_state_name
+        return
       end
 
-      # ensure state_name belongs to country without states, or that it matches a predefined state name/abbr
-      if state_name.present? && country.states.present?
-        states = country.states.find_all_by_name_or_abbr(state_name)
-
-        if states.size == 1
-          self.state = states.first
-          clear_state_name
-        else
-          errors.add(:state, :invalid)
-        end
+      # A name is only acceptable when it names nothing the country knows —
+      # otherwise normalize_state would have turned it into a code.
+      if state_name.present?
+        errors.add(:state, :invalid) if country.states.any?
+        return
       end
 
-      # ensure at least one state field is populated
-      errors.add :state, :blank if state.blank? && state_name.blank?
+      errors.add :state, :blank
     end
 
     def postal_code_validate

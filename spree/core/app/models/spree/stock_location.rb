@@ -28,8 +28,38 @@ module Spree
     has_many :variants, through: :stock_items
     has_many :stock_movements, through: :stock_items
 
-    belongs_to :state, class_name: 'Spree::State', optional: true
-    belongs_to :country, class_name: 'Spree::Country'
+    # Geography is reference data, read back through the registry from the
+    # codes this row stores.
+    def country
+      Spree::Country.by_iso(country_iso) if country_iso.present?
+    end
+
+    def country=(value)
+      self[:country_iso] = value&.iso&.to_s&.upcase
+    end
+
+    def state
+      Spree::State.resolve(country_iso, state_abbr) if country_iso.present? && state_abbr.present?
+    end
+
+    # A subdivision that means nothing in this country came from the country
+    # the location just moved off, so it is dropped rather than kept as a code
+    # no lookup will ever resolve. Mirrors Spree::Address.
+    def normalize_state_abbr
+      return if state_abbr.blank?
+
+      if country_iso.blank?
+        self[:state_abbr] = nil
+        return
+      end
+
+      self[:state_abbr] = Spree::IsoData.subdivision_code(country_iso, state_abbr)
+    end
+
+    def state=(value)
+      self.state_abbr = value&.abbr
+      self.country_iso ||= value.country_iso if value
+    end
 
     validates :kind, presence: true
     validates :pickup_stock_policy, inclusion: { in: PICKUP_STOCK_POLICIES }
@@ -39,36 +69,38 @@ module Spree
 
     self.whitelisted_ransackable_attributes = %w[
       name active default kind pickup_enabled
-      country_id state_id created_at updated_at
+      country_iso state_abbr created_at updated_at
     ]
 
     scope :active, -> { where(active: true) }
     scope :pickup_enabled, -> { where(pickup_enabled: true) }
     scope :order_default, -> { order(default: :desc, name: :asc) }
 
-    before_validation :normalize_country
-    before_validation :normalize_state
+    before_validation :normalize_state_abbr
 
     after_create :create_stock_items, if: :propagate_all_variants?
     after_save :ensure_one_default
     after_update :conditional_touch_records
 
-    delegate :name, :iso3, :iso, :iso_name, to: :country, prefix: true, allow_nil: true
-    delegate :abbr, to: :state, prefix: true, allow_nil: true
+    delegate :name, :iso3, :iso_name, to: :country, prefix: true, allow_nil: true
 
-    # Writer methods for API convenience — accept ISO/abbr codes instead of FK IDs.
-    # Mirrors Spree::Address: SDK clients use country_iso/state_abbr because
-    # Country/State don't expose prefixed IDs (their `iso` is the public handle).
+    # SDK clients use country_iso/state_abbr because Country/State don't expose
+    # prefixed IDs — their `iso` is the public handle.
+    #
+    # A blank code leaves the country alone, mirroring Spree::Address: partial
+    # updates post only the fields they change.
     def country_iso=(value)
-      @country_iso_input = value
+      return if value.blank?
+
+      super(value.to_s.upcase)
     end
 
     def state_abbr=(value)
-      @state_abbr_input = value
+      super(value.presence&.to_s&.upcase)
     end
 
     def state_text
-      state.try(:abbr) || state.try(:name) || state_name
+      state_abbr.presence || state.try(:name) || state_name
     end
 
     # Wrapper for creating a new stock item respecting the backorderable config
@@ -208,22 +240,6 @@ module Spree
     end
 
     private
-
-    def normalize_country
-      iso = @country_iso_input
-      return if iso.blank?
-
-      self.country = Spree::Country.by_iso(iso)
-      @country_iso_input = nil
-    end
-
-    def normalize_state
-      abbr = @state_abbr_input
-      return if abbr.blank? || country.blank?
-
-      self.state = country.states.find_by(abbr: abbr)
-      @state_abbr_input = nil
-    end
 
     def create_stock_items
       Spree::StockLocations::StockItems::CreateJob.perform_later(self)

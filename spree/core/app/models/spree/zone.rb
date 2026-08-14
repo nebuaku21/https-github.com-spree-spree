@@ -50,16 +50,21 @@ module Spree
     # Returns the matching zone with the highest priority zone type (State, Country, Zone.)
     # Returns nil in the case of no matches.
     # Accepts either an address (with country_id/state_id) or a Spree::Country directly.
+    #
+    # Zones address their members by country and state row id, and countries
+    # and states became reference data in 6.0
+    # (docs/plans/6.0-drop-country-state-models.md) — a Spree::Country has no
+    # id, and a 6.0 address carries only ISO codes. Rather than crash the
+    # pricing and checkout paths that reach this through Spree::Current.zone,
+    # matching reports no zone until the tax provider replaces it
+    # (docs/plans/6.0-tax-provider.md Phase 5).
     def self.match(address_or_country)
       return unless address_or_country
+      return unless address_or_country.respond_to?(:country_id)
 
-      if address_or_country.is_a?(Spree::Country)
-        country_id = address_or_country.id
-        state_id = nil
-      else
-        country_id = address_or_country.country_id
-        state_id = address_or_country.state_id
-      end
+      country_id = address_or_country.country_id
+      state_id = address_or_country.state_id
+      return if country_id.blank? && state_id.blank?
 
       matches = includes(:zone_members).
                   order('spree_zones.zone_members_count', 'spree_zones.created_at').
@@ -99,6 +104,8 @@ module Spree
 
     def include?(address)
       return false unless address
+      # See .match — a 6.0 address has no country/state ids to compare.
+      return false unless address.respond_to?(:country_id)
 
       members.any? do |zone_member|
         case zone_member.zoneable_type
