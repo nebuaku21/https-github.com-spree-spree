@@ -4,10 +4,9 @@ module Spree
 
     include Spree::UniqueName
 
-    with_options dependent: :destroy, inverse_of: :zone do
-      has_many :zone_members, class_name: 'Spree::ZoneMember'
-      has_many :tax_rates
-    end
+    # Tax rates named their zone until 6.0; they carry their own country and
+    # state now, so a zone owns nothing tax-side.
+    has_many :zone_members, class_name: 'Spree::ZoneMember', dependent: :destroy, inverse_of: :zone
     with_options through: :zone_members, source: :zoneable do
       has_many :countries, source_type: 'Spree::Country'
       has_many :states, source_type: 'Spree::State'
@@ -22,10 +21,6 @@ module Spree
     accepts_nested_attributes_for :zone_members, allow_destroy: true, reject_if: proc { |a| a['zoneable_id'].blank? }
 
     self.whitelisted_ransackable_attributes = ['description']
-
-    def self.default_tax
-      Spree::Current.default_tax_zone
-    end
 
     def self.potential_matching_zones(zone)
       if zone.country?

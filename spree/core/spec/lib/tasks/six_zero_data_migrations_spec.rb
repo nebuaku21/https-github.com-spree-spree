@@ -12,6 +12,7 @@ describe '6.0 data migration tasks' do
     load Spree::Core::Engine.root.join('lib', 'tasks', 'order_market_backfill.rake')
     load Spree::Core::Engine.root.join('lib', 'tasks', 'store_binding_migration.rake')
     load Spree::Core::Engine.root.join('lib', 'tasks', 'fulfillment_statuses_migration.rake')
+    load Spree::Core::Engine.root.join('lib', 'tasks', 'tax_zones_migration.rake')
     load Spree::Core::Engine.root.join('lib', 'tasks', 'capture_methods_migration.rake')
   end
 
@@ -184,12 +185,161 @@ describe '6.0 data migration tasks' do
     end
   end
 
+  describe 'spree:backfill_tax_store_ids' do
+    it 'assigns the default store to unbound rows and skips bound ones' do
+      other_store = create(:store)
+      bound_category = create(:tax_category)
+      bound_category.update_columns(store_id: other_store.id)
+      legacy_category = create(:tax_category)
+      legacy_category.update_columns(store_id: nil)
+      legacy_rate = create(:tax_rate)
+      legacy_rate.update_columns(store_id: nil)
+
+      run_task('spree:backfill_tax_store_ids')
+
+      expect(legacy_category.reload.store_id).to eq(@default_store.id)
+      expect(legacy_rate.reload.store_id).to eq(@default_store.id)
+      expect(bound_category.reload.store_id).to eq(other_store.id)
+    end
+
+    it 'binds soft-deleted rows too' do
+      deleted_rate = create(:tax_rate)
+      deleted_rate.destroy
+      deleted_rate.update_columns(store_id: nil)
+
+      run_task('spree:backfill_tax_store_ids')
+
+      expect(Spree::TaxRate.with_deleted.find(deleted_rate.id).store_id).to eq(@default_store.id)
+    end
+  end
+
+  describe 'spree:migrate_tax_zones' do
+    let(:germany) { Spree::Country.find_by(iso: 'DE') || create(:country, iso: 'DE', name: 'Germany') }
+    let(:france) { Spree::Country.find_by(iso: 'FR') || create(:country, iso: 'FR', name: 'France') }
+
+    def zone_with(*zoneables)
+      zone = create(:zone, name: "Tax Zone #{Time.current.to_f}#{rand(1000)}", kind: 'country')
+      zoneables.each { |zoneable| create(:zone_member, zone: zone, zoneable: zoneable) }
+      zone
+    end
+
+    def unconverted_rate(zone, **attributes)
+      create(:tax_rate, **attributes).tap do |rate|
+        rate.update_columns(country_iso: nil, state_code: nil, zone_id: zone.id)
+      end
+    end
+
+    it 'copies a single-country zone onto the rate' do
+      rate = unconverted_rate(zone_with(germany))
+
+      run_task('spree:migrate_tax_zones')
+
+      expect(rate.reload.country_iso).to eq(germany.iso)
+      expect(rate.state_code).to be_nil
+    end
+
+    it 'splits a multi-country zone into one rate per country' do
+      rate = unconverted_rate(zone_with(germany, france), amount: 0.19)
+
+      expect { run_task('spree:migrate_tax_zones') }.to change(Spree::TaxRate, :count).by(1)
+
+      countries = Spree::TaxRate.where(name: rate.name).map(&:country_iso)
+      expect(countries).to contain_exactly(germany.iso, france.iso)
+      expect(Spree::TaxRate.where(name: rate.name).map(&:amount).uniq).to eq([0.19])
+    end
+
+    it 'keeps a state member as a country and state pair' do
+      state = create(:state, country: germany, abbr: 'BE', name: 'Berlin')
+      rate = unconverted_rate(zone_with(state))
+
+      run_task('spree:migrate_tax_zones')
+
+      expect(rate.reload.country_iso).to eq(germany.iso)
+      expect(rate.state_code).to eq(state.abbr)
+    end
+
+    it 'leaves a memberless zone as an every-country rate' do
+      rate = unconverted_rate(zone_with)
+
+      run_task('spree:migrate_tax_zones')
+
+      expect(rate.reload.country_iso).to be_nil
+    end
+
+    it 'is idempotent' do
+      unconverted_rate(zone_with(germany, france))
+      run_task('spree:migrate_tax_zones')
+
+      expect { run_task('spree:migrate_tax_zones') }.not_to change(Spree::TaxRate, :count)
+    end
+
+    context 'price rules restricted by zone' do
+      let(:price_list) { create(:price_list) }
+
+      def legacy_rule(zone)
+        create(:zone_price_rule, price_list: price_list).tap do |rule|
+          rule.update_columns(preferences: { zone_ids: [zone.id.to_s] })
+        end
+      end
+
+      it 'restates the zone as the countries it contained' do
+        rule = legacy_rule(zone_with(germany, france))
+
+        run_task('spree:migrate_tax_zones')
+
+        expect(rule.reload.preferred_country_isos).to contain_exactly(germany.iso, france.iso)
+      end
+
+      # A state-level zone can only be expressed as its states' countries,
+      # which lets the rule through for the rest of that country too.
+      it 'widens a state-level zone to the country' do
+        state = create(:state, country: germany, abbr: 'BE', name: 'Berlin')
+        rule = legacy_rule(zone_with(state))
+
+        run_task('spree:migrate_tax_zones')
+
+        expect(rule.reload.preferred_country_isos).to eq([germany.iso])
+      end
+
+      it 'is idempotent over a legacy row' do
+        rule = legacy_rule(zone_with(germany))
+        run_task('spree:migrate_tax_zones')
+        converted = rule.reload.preferred_country_isos
+
+        run_task('spree:migrate_tax_zones')
+
+        expect(rule.reload.preferred_country_isos).to eq(converted)
+        expect(rule.reload.preferences).not_to have_key(:zone_ids)
+      end
+
+      it 'leaves a rule the merchant already set countries on alone' do
+        rule = create(:zone_price_rule, price_list: price_list, country_isos: [france.iso])
+
+        run_task('spree:migrate_tax_zones')
+
+        expect(rule.reload.preferred_country_isos).to eq([france.iso])
+      end
+
+      # A zone that was deleted and one that never had members both leave no
+      # country to restrict by, so the rule stops narrowing its price list.
+      # The task reports the count; there is nothing to fall back on.
+      it 'clears a rule whose zones resolve to no country' do
+        rule = legacy_rule(zone_with)
+
+        run_task('spree:migrate_tax_zones')
+
+        expect(rule.reload.preferred_country_isos).to be_empty
+        expect(rule.preferences).not_to have_key(:zone_ids)
+      end
+    end
+  end
+
   describe 'spree:migrate_zones_to_delivery_zones' do
     let!(:country) { Spree::Country.find_by(iso: 'US') || create(:country_us) }
     let!(:zone) do
-      zone = Spree::Zone.create!(name: "Legacy Ship Zone #{Time.current.to_f}", kind: 'shipping')
-      zone.zone_members.create!(zoneable: country)
-      zone
+      create(:zone, name: "Legacy Ship Zone #{Time.current.to_f}", kind: 'shipping').tap do |zone|
+        create(:zone_member, zone: zone, zoneable: country)
+      end
     end
     let!(:delivery_method) { create(:shipping_method) }
 
